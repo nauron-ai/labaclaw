@@ -196,6 +196,14 @@ fn maybe_prepare_responsibility_decision(message: &str) -> Option<Responsibility
     let current_message = extract_current_user_message(message);
     maybe_prepare_dev_calculator_decision(current_message)
         .or_else(|| maybe_prepare_market_ta_decision(current_message))
+        .or_else(|| {
+            if current_message == message.trim() {
+                None
+            } else {
+                maybe_prepare_dev_calculator_decision(message)
+                    .or_else(|| maybe_prepare_market_ta_decision(message))
+            }
+        })
 }
 
 fn extract_current_user_message(message: &str) -> &str {
@@ -574,7 +582,19 @@ fn extract_named_text(text: &str, label: &str) -> Option<String> {
                 .next()
                 .map(str::trim)
                 .filter(|candidate| !candidate.is_empty())?;
-            return Some(value.to_string());
+            let normalized = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+                value.trim_matches('"').to_string()
+            } else {
+                value
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(value)
+                    .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '.'))
+                    .to_string()
+            };
+            if !normalized.is_empty() {
+                return Some(normalized);
+            }
         }
     }
     None
@@ -8408,6 +8428,22 @@ Let me check the result."#;
     }
 
     #[test]
+    fn responsibility_decision_for_calculator_followup_uses_recent_context() {
+        let decision = maybe_prepare_responsibility_decision(
+            "Recent conversation context:\nUser: stwórz kalkulator zmiennoprzecinkowy\nAssistant: doprecyzuj Rust, CLI, input, operatory, nawiasy, unary minus i delivery\n\nCurrent message:\nUżyj Rust. Ma to być CLI. Wejście: pojedyncze wyrażenie jako pierwszy argument. Operatory: + - * /. Wymagane nawiasy, unary minus i liczby f64. Delivery: artefakty workera i build logs.",
+        )
+        .expect("calculator follow-up should reuse prior context");
+
+        match decision {
+            ResponsibilityDecision::DelegateExecution(mission) => {
+                assert_eq!(mission.pack_id, "software_builder");
+                assert!(mission.task.contains("Użyj Rust."));
+            }
+            other => panic!("expected DelegateExecution, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn responsibility_decision_for_oversized_software_request_delegates_analysis() {
         let decision = maybe_prepare_responsibility_decision(
             "Przygotuj PRD, brief wymagań, architekturę oraz plan wdrożenia dla kalkulatora w Rust z liczbami zmiennoprzecinkowymi, nawiasami, CLI, testami, rolloutem i acceptance criteria.",
@@ -8451,5 +8487,23 @@ Let me check the result."#;
             }
             other => panic!("expected DelegateExecution, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_named_text_trims_following_unstructured_tail() {
+        assert_eq!(
+            extract_named_text(
+                "ticker=BTCUSDT timeframe=4h horizon=3d exchange=Binance source=manual-chart trend=bullish. Chcę trade setup z biasem",
+                "trend",
+            ),
+            Some("bullish".into())
+        );
+        assert_eq!(
+            extract_named_text(
+                "ticker=BTCUSDT timeframe=4h horizon=3d exchange=Binance source=manual-chart",
+                "source",
+            ),
+            Some("manual-chart".into())
+        );
     }
 }

@@ -42,6 +42,9 @@ use std::net::SocketAddr;
 use std::time::Instant;
 use uuid::Uuid;
 
+const API_CHAT_HISTORY_MEMORY_KEY_PREFIX: &str = "api_chat_history";
+const MAX_API_CHAT_PERSISTED_TURNS: usize = 12;
+
 // ══════════════════════════════════════════════════════════════════════════════
 // /api/chat — LabaClaw-native endpoint
 // ══════════════════════════════════════════════════════════════════════════════
@@ -64,8 +67,149 @@ pub struct ApiChatBody {
     pub context: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ApiChatHistoryTurn {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ApiChatPersistedHistory {
+    version: u8,
+    turns: Vec<ApiChatHistoryTurn>,
+}
+
 fn api_chat_memory_key() -> String {
     format!("api_chat_msg_{}", Uuid::new_v4())
+}
+
+fn api_chat_history_memory_key(session_id: &str) -> String {
+    format!("{API_CHAT_HISTORY_MEMORY_KEY_PREFIX}:{session_id}")
+}
+
+fn merge_api_chat_context_lines(
+    persisted_turns: &[ApiChatHistoryTurn],
+    explicit_context: &[String],
+) -> Vec<String> {
+    let mut merged = persisted_turns
+        .iter()
+        .filter_map(|turn| {
+            let content = turn.content.trim();
+            if content.is_empty() {
+                None
+            } else {
+                let role = match turn.role.as_str() {
+                    "user" => "User",
+                    "assistant" => "Assistant",
+                    other => other,
+                };
+                Some(format!("{role}: {content}"))
+            }
+        })
+        .collect::<Vec<_>>();
+
+    merged.extend(
+        explicit_context
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .map(str::to_string),
+    );
+
+    if merged.len() > MAX_API_CHAT_PERSISTED_TURNS {
+        let keep_from = merged.len().saturating_sub(MAX_API_CHAT_PERSISTED_TURNS);
+        merged.drain(0..keep_from);
+    }
+
+    merged
+}
+
+async fn load_api_chat_history(
+    state: &AppState,
+    session_id: Option<&str>,
+) -> Vec<ApiChatHistoryTurn> {
+    let Some(session_id) = session_id else {
+        return Vec::new();
+    };
+    let key = api_chat_history_memory_key(session_id);
+    let Some(entry) = state.mem.get(&key).await.ok().flatten() else {
+        return Vec::new();
+    };
+
+    match serde_json::from_str::<ApiChatPersistedHistory>(&entry.content) {
+        Ok(history) => history.turns,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to parse persisted /api/chat history for session {}: {}",
+                session_id,
+                err
+            );
+            Vec::new()
+        }
+    }
+}
+
+async fn persist_api_chat_history(
+    state: &AppState,
+    session_id: Option<&str>,
+    prior_turns: &[ApiChatHistoryTurn],
+    message: &str,
+    reply: &str,
+) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+
+    let mut turns = prior_turns
+        .iter()
+        .filter(|turn| !turn.content.trim().is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    turns.push(ApiChatHistoryTurn {
+        role: "user".into(),
+        content: message.trim().to_string(),
+    });
+    if !reply.trim().is_empty() {
+        turns.push(ApiChatHistoryTurn {
+            role: "assistant".into(),
+            content: reply.trim().to_string(),
+        });
+    }
+    if turns.len() > MAX_API_CHAT_PERSISTED_TURNS {
+        let keep_from = turns.len().saturating_sub(MAX_API_CHAT_PERSISTED_TURNS);
+        turns.drain(0..keep_from);
+    }
+
+    let payload = ApiChatPersistedHistory { version: 1, turns };
+    let serialized = match serde_json::to_string(&payload) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to serialize /api/chat history for session {}: {}",
+                session_id,
+                err
+            );
+            return;
+        }
+    };
+
+    let key = api_chat_history_memory_key(session_id);
+    if let Err(err) = state
+        .mem
+        .store(
+            &key,
+            &serialized,
+            MemoryCategory::Conversation,
+            Some(session_id),
+        )
+        .await
+    {
+        tracing::warn!(
+            "Failed to persist /api/chat history for session {}: {}",
+            session_id,
+            err
+        );
+    }
 }
 
 /// `POST /api/chat` — full agent loop with tools and memory.
@@ -150,16 +294,14 @@ pub async fn handle_api_chat(
             .await;
     }
 
+    let persisted_turns = load_api_chat_history(&state, session_id).await;
+    let merged_context = merge_api_chat_context_lines(&persisted_turns, &chat_body.context);
+
     // ── Build enriched message with optional context ──
-    let enriched_message = if chat_body.context.is_empty() {
+    let enriched_message = if merged_context.is_empty() {
         message.to_string()
     } else {
-        let recent: Vec<&String> = chat_body.context.iter().rev().take(10).rev().collect();
-        let context_block = recent
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<&str>>()
-            .join("\n");
+        let context_block = merged_context.join("\n");
         format!(
             "Recent conversation context:\n{}\n\nCurrent message:\n{}",
             context_block, message
@@ -199,6 +341,14 @@ pub async fn handle_api_chat(
                 state.tools_registry_exec.as_ref(),
                 &leak_guard_cfg,
             );
+            persist_api_chat_history(
+                &state,
+                session_id,
+                &persisted_turns,
+                message,
+                &safe_response,
+            )
+            .await;
             let duration = started_at.elapsed();
 
             state
@@ -864,6 +1014,32 @@ mod tests {
         let k2 = api_chat_memory_key();
         assert_ne!(k1, k2);
         assert!(k1.starts_with("api_chat_msg_"));
+    }
+
+    #[test]
+    fn api_chat_context_merge_keeps_recent_turns_and_explicit_context() {
+        let persisted = vec![
+            ApiChatHistoryTurn {
+                role: "user".into(),
+                content: "stwórz kalkulator zmiennoprzecinkowy".into(),
+            },
+            ApiChatHistoryTurn {
+                role: "assistant".into(),
+                content: "doprecyzuj Rust, CLI i delivery".into(),
+            },
+        ];
+        let explicit = vec!["User: dopowiadam kontekst".to_string()];
+
+        let merged = merge_api_chat_context_lines(&persisted, &explicit);
+
+        assert_eq!(
+            merged,
+            vec![
+                "User: stwórz kalkulator zmiennoprzecinkowy".to_string(),
+                "Assistant: doprecyzuj Rust, CLI i delivery".to_string(),
+                "User: dopowiadam kontekst".to_string(),
+            ]
+        );
     }
 
     // ── Handler-level validation tests ──
