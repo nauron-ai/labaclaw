@@ -138,6 +138,8 @@ const CHANNEL_CONTEXT_TOKEN_ESTIMATE_TARGET: usize = 80_000;
 const CHANNEL_CONTEXT_MIN_KEEP_NON_SYSTEM_MESSAGES: usize = 10;
 /// Guardrail for hook-modified outbound channel content.
 const CHANNEL_HOOK_MAX_OUTBOUND_CHARS: usize = 20_000;
+const RESPONSIBILITY_CONTEXT_TURNS: usize = 6;
+const RESPONSIBILITY_CONTEXT_MESSAGE_CHARS: usize = 1_200;
 
 type ProviderCacheMap = Arc<Mutex<HashMap<String, Arc<dyn Provider>>>>;
 type RouteSelectionMap = Arc<Mutex<HashMap<String, ChannelRouteSelection>>>;
@@ -313,9 +315,44 @@ struct RuntimeAutonomyPolicy {
     memory_config: crate::config::MemoryConfig,
 }
 
+#[derive(Clone)]
+struct ResponsibilityRuntimeState {
+    config: Arc<Config>,
+    security: Arc<SecurityPolicy>,
+}
+
 fn runtime_config_store() -> &'static Mutex<HashMap<PathBuf, RuntimeConfigState>> {
     static STORE: OnceLock<Mutex<HashMap<PathBuf, RuntimeConfigState>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn responsibility_runtime_store() -> &'static Mutex<HashMap<PathBuf, ResponsibilityRuntimeState>> {
+    static STORE: OnceLock<Mutex<HashMap<PathBuf, ResponsibilityRuntimeState>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_responsibility_runtime(
+    workspace_dir: &Path,
+    config: Arc<Config>,
+    security: Arc<SecurityPolicy>,
+) {
+    responsibility_runtime_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            workspace_dir.to_path_buf(),
+            ResponsibilityRuntimeState { config, security },
+        );
+}
+
+fn responsibility_runtime_for_workspace(
+    workspace_dir: &Path,
+) -> Option<ResponsibilityRuntimeState> {
+    responsibility_runtime_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(workspace_dir)
+        .cloned()
 }
 
 const SYSTEMD_STATUS_ARGS: [&str; 3] = ["--user", "is-active", "labaclaw.service"];
@@ -2105,6 +2142,56 @@ fn trim_channel_prompt_history(history: &mut Vec<ChatMessage>) -> bool {
     }
 
     trimmed
+}
+
+fn build_responsibility_message_from_history(
+    prior_turns: &[ChatMessage],
+    current_message: &str,
+) -> String {
+    let recent_turns: Vec<&ChatMessage> = prior_turns
+        .iter()
+        .filter(|turn| matches!(turn.role.as_str(), "user" | "assistant"))
+        .rev()
+        .take(RESPONSIBILITY_CONTEXT_TURNS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if recent_turns.is_empty() {
+        return current_message.trim().to_string();
+    }
+
+    let mut composed = String::from("Recent conversation:\n");
+    for turn in recent_turns {
+        let label = if turn.role == "user" {
+            "User"
+        } else {
+            "Assistant"
+        };
+        let snippet =
+            truncate_with_ellipsis(turn.content.trim(), RESPONSIBILITY_CONTEXT_MESSAGE_CHARS);
+        let _ = writeln!(composed, "{label}: {snippet}");
+    }
+    composed.push_str("\nCurrent message:\n");
+    composed.push_str(current_message.trim());
+    composed
+}
+
+async fn maybe_handle_channel_responsibility_decision(
+    ctx: &ChannelRuntimeContext,
+    prior_turns: &[ChatMessage],
+    current_message: &str,
+) -> Result<Option<String>> {
+    let Some(runtime) = responsibility_runtime_for_workspace(ctx.workspace_dir.as_ref()) else {
+        return Ok(None);
+    };
+    let composed_message = build_responsibility_message_from_history(prior_turns, current_message);
+    crate::agent::loop_::maybe_handle_responsibility_decision(
+        runtime.config.as_ref(),
+        runtime.security,
+        &composed_message,
+    )
+    .await
 }
 
 fn rollback_orphan_user_turn(
@@ -3905,13 +3992,6 @@ If this input is legitimate, rephrase the request and avoid instruction-override
     let timestamped_content = format!("[{now}] {llm_user_content}");
     let persisted_user_content = msg.content.clone();
 
-    // Preserve user turn before the LLM call so interrupted requests keep context.
-    append_sender_turn(
-        ctx.as_ref(),
-        &history_key,
-        ChatMessage::user(&persisted_user_content),
-    );
-
     // Build history from per-sender conversation cache.
     let prior_turns_raw = ctx
         .conversation_histories
@@ -3922,33 +4002,99 @@ If this input is legitimate, rephrase the request and avoid instruction-override
         .unwrap_or_default();
     let mut prior_turns = normalize_cached_channel_turns(prior_turns_raw);
 
-    if let Some(last_turn) = prior_turns.last_mut() {
-        if last_turn.role == "user" {
-            // Preserve any merged prior-user prefix (e.g. interrupted prior turn)
-            // and only rewrite the latest user segment with a fresh timestamp.
-            if let Some(prefix) = last_turn.content.strip_suffix(&persisted_user_content) {
-                last_turn.content = format!("{prefix}{timestamped_content}");
-            } else {
-                last_turn.content = timestamped_content.clone();
+    match maybe_handle_channel_responsibility_decision(ctx.as_ref(), &prior_turns, &msg.content)
+        .await
+    {
+        Ok(Some(response)) => {
+            append_sender_turn(
+                ctx.as_ref(),
+                &history_key,
+                ChatMessage::user(&persisted_user_content),
+            );
+            append_sender_turn(
+                ctx.as_ref(),
+                &history_key,
+                ChatMessage::assistant(&response),
+            );
+            if runtime_defaults.auto_save_memory
+                && response.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+            {
+                let assistant_key = assistant_memory_key(&msg);
+                let _ = ctx
+                    .memory
+                    .store(
+                        &assistant_key,
+                        &response,
+                        crate::memory::MemoryCategory::Conversation,
+                        None,
+                    )
+                    .await;
             }
-
-            // Only enrich with memory context when there is no prior
-            // conversation history. Follow-up turns already include context
-            // from previous messages.
-            if !had_prior_history {
-                let memory_context = build_memory_context(
-                    ctx.memory.as_ref(),
-                    &msg.content,
-                    runtime_defaults.min_relevance_score,
-                    Some(&history_key),
-                )
-                .await;
-                if !memory_context.is_empty() {
-                    last_turn.content = format!("{memory_context}{}", last_turn.content);
+            println!(
+                "  🤖 Reply ({}ms): {}",
+                started_at.elapsed().as_millis(),
+                truncate_with_ellipsis(&response, 80)
+            );
+            if let Some(channel) = target_channel.as_ref() {
+                if let Err(err) = channel
+                    .send(
+                        &SendMessage::new(response, &msg.reply_target)
+                            .in_thread(msg.thread_ts.clone()),
+                    )
+                    .await
+                {
+                    eprintln!("  ❌ Failed to reply on {}: {err}", channel.name());
                 }
             }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            let safe_err = providers::sanitize_api_error(&err.to_string());
+            let response = format!("⚠️ Failed while preparing delegated execution: {safe_err}");
+            append_sender_turn(
+                ctx.as_ref(),
+                &history_key,
+                ChatMessage::user(&persisted_user_content),
+            );
+            append_sender_turn(
+                ctx.as_ref(),
+                &history_key,
+                ChatMessage::assistant(&response),
+            );
+            if let Some(channel) = target_channel.as_ref() {
+                let _ = channel
+                    .send(
+                        &SendMessage::new(response, &msg.reply_target)
+                            .in_thread(msg.thread_ts.clone()),
+                    )
+                    .await;
+            }
+            return;
         }
     }
+
+    let mut current_user_turn = ChatMessage::user(&timestamped_content);
+    if !had_prior_history {
+        let memory_context = build_memory_context(
+            ctx.memory.as_ref(),
+            &msg.content,
+            runtime_defaults.min_relevance_score,
+            Some(&history_key),
+        )
+        .await;
+        if !memory_context.is_empty() {
+            current_user_turn.content = format!("{memory_context}{}", current_user_turn.content);
+        }
+    }
+
+    // Preserve user turn before the LLM call so interrupted requests keep context.
+    append_sender_turn(
+        ctx.as_ref(),
+        &history_key,
+        ChatMessage::user(&persisted_user_content),
+    );
+    prior_turns.push(current_user_turn);
 
     let expose_internal_tool_details =
         msg.channel == "cli" || should_expose_internal_tool_details(&msg.content);
@@ -5988,6 +6134,8 @@ pub async fn start_channels(config: Config) -> Result<()> {
         }
     }
 
+    let built_tools =
+        crate::agent::loop_::filter_primary_agent_tools_or_fail(&config, built_tools)?;
     let tools_registry = Arc::new(built_tools);
 
     let skills = crate::skills::load_skills_with_config(&workspace, &config);
@@ -6221,6 +6369,12 @@ pub async fn start_channels(config: Config) -> Result<()> {
     let session_manager = shared_session_manager(&config.agent.session, &config.workspace_dir)?
         .map(|mgr| mgr as Arc<dyn SessionManager + Send + Sync>);
 
+    register_responsibility_runtime(
+        &config.workspace_dir,
+        Arc::new(config.clone()),
+        Arc::clone(&security),
+    );
+
     let runtime_ctx = Arc::new(ChannelRuntimeContext {
         channels_by_name,
         provider: Arc::clone(&provider),
@@ -6292,7 +6446,7 @@ mod tests {
     use crate::memory::{Memory, MemoryCategory, SqliteMemory};
     use crate::observability::NoopObserver;
     use crate::providers::{ChatMessage, Provider};
-    use crate::security::AutonomyLevel;
+    use crate::security::{AutonomyLevel, SecurityPolicy};
     use crate::tools::{Tool, ToolResult};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7521,6 +7675,110 @@ BTC is currently around $65,000 based on latest tool output."#
         let sent = channel_impl.sent_messages.lock().await;
         assert_eq!(sent.len(), 1);
         assert!(sent[0].contains("response-1"));
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_uses_responsibility_preflight_for_follow_up_turns() {
+        if !crate::worker_plane::distributed_support_compiled() {
+            return;
+        }
+
+        let workspace = make_workspace();
+        let workspace_dir = workspace.path().to_path_buf();
+        let config_path = workspace_dir.join("config.toml");
+        std::fs::write(&config_path, "").unwrap();
+
+        let mut config = crate::config::Config::default();
+        config.workspace_dir = workspace_dir.clone();
+        config.config_path = config_path;
+        config.worker_plane.enabled = true;
+        config.worker_plane.mode = "redpanda_k8s".to_string();
+        let security = Arc::new(SecurityPolicy::from_config(
+            &config.autonomy,
+            &config.workspace_dir,
+        ));
+        register_responsibility_runtime(&workspace_dir, Arc::new(config), Arc::clone(&security));
+
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert(channel.name().to_string(), channel);
+
+        let provider_impl = Arc::new(HistoryCaptureProvider::default());
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let mut provider_cache_seed: HashMap<String, Arc<dyn Provider>> = HashMap::new();
+        provider_cache_seed.insert("test-provider".to_string(), Arc::clone(&provider));
+
+        let follow_up_msg = traits::ChannelMessage {
+            id: "msg-responsibility-followup-1".to_string(),
+            sender: "alice".to_string(),
+            reply_target: "chat-responsibility-followup".to_string(),
+            content: "ok, zbuduj taki kalkulator".to_string(),
+            channel: "test-channel".to_string(),
+            timestamp: 1,
+            thread_ts: None,
+        };
+        let history_key = conversation_history_key(&follow_up_msg);
+        let seeded_history = vec![
+            ChatMessage::user("stwórz kalkulator zmiennoprzecinkowy w wasm jak myslisz czego potrzeba"),
+            ChatMessage::assistant("Kalkulator zmiennoprzecinkowy w WASI wymaga doprecyzowania targetu uruchomieniowego, formy produktu i formatu wejścia."),
+            ChatMessage::user("bardziej interesuje mnie w kierunku wasi"),
+        ];
+
+        let runtime_ctx = Arc::new(ChannelRuntimeContext {
+            channels_by_name: Arc::new(channels_by_name),
+            provider: Arc::clone(&provider),
+            default_provider: Arc::new("test-provider".to_string()),
+            memory: Arc::new(NoopMemory),
+            tools_registry: Arc::new(vec![Box::new(MockPriceTool), Box::new(MockEchoTool)]),
+            observer: Arc::new(NoopObserver),
+            system_prompt: Arc::new("test-system-prompt".to_string()),
+            model: Arc::new("default-model".to_string()),
+            temperature: 0.0,
+            auto_save_memory: false,
+            max_tool_iterations: 5,
+            min_relevance_score: 0.0,
+            conversation_histories: Arc::new(Mutex::new(HashMap::from([(
+                history_key,
+                seeded_history,
+            )]))),
+            conversation_locks: Default::default(),
+            session_config: crate::config::AgentSessionConfig::default(),
+            session_manager: None,
+            provider_cache: Arc::new(Mutex::new(provider_cache_seed)),
+            route_overrides: Arc::new(Mutex::new(HashMap::new())),
+            api_key: None,
+            api_url: None,
+            reliability: Arc::new(crate::config::ReliabilityConfig::default()),
+            provider_runtime_options: providers::ProviderRuntimeOptions::default(),
+            workspace_dir: Arc::new(workspace_dir),
+            message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
+            interrupt_on_new_message: false,
+            multimodal: crate::config::MultimodalConfig::default(),
+            hooks: None,
+            non_cli_excluded_tools: Arc::new(Mutex::new(vec!["mock_price".to_string()])),
+            tool_call_dedup_exempt: Arc::new(Vec::new()),
+            query_classification: crate::config::QueryClassificationConfig::default(),
+            model_routes: Vec::new(),
+            approval_manager: mock_price_approved_manager(),
+            safety_heartbeat: None,
+            startup_perplexity_filter: crate::config::PerplexityFilterConfig::default(),
+        });
+
+        process_channel_message(runtime_ctx, follow_up_msg, CancellationToken::new()).await;
+
+        let calls = provider_impl
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(
+            calls.is_empty(),
+            "provider should not be called when responsibility preflight handles the turn"
+        );
+
+        let sent = channel_impl.sent_messages.lock().await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("doprecyzuj") || sent[0].contains("CLI albo biblioteka"));
     }
 
     #[tokio::test]

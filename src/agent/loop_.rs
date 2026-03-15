@@ -80,7 +80,7 @@ const CANARY_EXFILTRATION_BLOCK_MESSAGE: &str =
 /// Matches the channel-side constant in `channels/mod.rs`.
 const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
 
-fn filter_primary_agent_tools_or_fail(
+pub(crate) fn filter_primary_agent_tools_or_fail(
     config: &Config,
     tools_registry: Vec<Box<dyn Tool>>,
 ) -> Result<Vec<Box<dyn Tool>>> {
@@ -734,7 +734,7 @@ fn extract_named_number_prefer_current(
         .or_else(|| context_message.and_then(|context| extract_named_number(context, label)))
 }
 
-async fn maybe_handle_responsibility_decision(
+pub(crate) async fn maybe_handle_responsibility_decision(
     config: &Config,
     security: Arc<SecurityPolicy>,
     message: &str,
