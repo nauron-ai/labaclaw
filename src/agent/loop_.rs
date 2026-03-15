@@ -8572,11 +8572,11 @@ Let me check the result."#;
         let text = "Expression input format: single arithmetic expression as argv[1]. Delivery target: worker artifacts.";
         assert_eq!(
             extract_named_text(text, "expression").as_deref(),
-            Some("single")
+            Some("single arithmetic expression as argv[1]")
         );
         assert_eq!(
             extract_named_text(text, "delivery").as_deref(),
-            Some("worker")
+            Some("worker artifacts")
         );
     }
 
