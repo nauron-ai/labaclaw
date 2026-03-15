@@ -4040,6 +4040,14 @@ pub struct WorkerPlaneKubernetesConfig {
     /// Service account name used by the worker-plane factory.
     #[serde(default = "default_worker_plane_service_account")]
     pub service_account: String,
+
+    /// Expected worker runtime image used for dedicated child Deployments.
+    ///
+    /// When set to a real image reference, `claw` includes it in child-agent
+    /// compatibility decisions and can recycle stale retained agents after a
+    /// worker-plane rollout.
+    #[serde(default = "default_worker_plane_worker_image")]
+    pub worker_image: String,
 }
 
 /// Docker runtime configuration (`[runtime.docker]` section).
@@ -4247,6 +4255,10 @@ fn validate_worker_plane_config(config: &WorkerPlaneConfig) -> Result<()> {
                 "worker_plane.kubernetes.service_account",
                 config.kubernetes.service_account.as_str(),
             ),
+            (
+                "worker_plane.kubernetes.worker_image",
+                config.kubernetes.worker_image.as_str(),
+            ),
         ] {
             let value = raw_value.trim();
             if value.is_empty() {
@@ -4299,6 +4311,10 @@ fn default_worker_plane_namespace() -> String {
 
 fn default_worker_plane_service_account() -> String {
     "labaclaw-worker-plane".into()
+}
+
+fn default_worker_plane_worker_image() -> String {
+    "worker-plane-managed".into()
 }
 
 fn default_docker_image() -> String {
@@ -4419,6 +4435,7 @@ impl Default for WorkerPlaneKubernetesConfig {
         Self {
             namespace: default_worker_plane_namespace(),
             service_account: default_worker_plane_service_account(),
+            worker_image: default_worker_plane_worker_image(),
         }
     }
 }
@@ -10161,6 +10178,9 @@ impl Config {
         if let Some(service_account) = env_value_any(&["LABACLAW_WORKER_PLANE_SERVICE_ACCOUNT"]) {
             self.worker_plane.kubernetes.service_account = service_account;
         }
+        if let Some(worker_image) = env_value_any(&["LABACLAW_WORKER_PLANE_WORKER_IMAGE"]) {
+            self.worker_plane.kubernetes.worker_image = worker_image;
+        }
         // Proxy enabled flag: LABACLAW_PROXY_ENABLED
         let explicit_proxy_enabled = std::env::var("LABACLAW_PROXY_ENABLED")
             .ok()
@@ -14871,6 +14891,10 @@ default_model = "legacy-model"
         std::env::set_var("LABACLAW_RUSTFS_PREFIX", "labaclaw");
         std::env::set_var("LABACLAW_RUSTFS_FORCE_PATH_STYLE", "true");
         std::env::set_var("LABACLAW_WORKER_PLANE_NAMESPACE", "labaclaw-workers");
+        std::env::set_var(
+            "LABACLAW_WORKER_PLANE_WORKER_IMAGE",
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016",
+        );
 
         config.apply_env_overrides();
 
@@ -14888,6 +14912,10 @@ default_model = "legacy-model"
         assert_eq!(config.worker_plane.artifacts.prefix, "labaclaw");
         assert!(config.worker_plane.artifacts.force_path_style);
         assert_eq!(config.worker_plane.kubernetes.namespace, "labaclaw-workers");
+        assert_eq!(
+            config.worker_plane.kubernetes.worker_image,
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016"
+        );
 
         std::env::remove_var("LABACLAW_WORKER_PLANE_ENABLED");
         std::env::remove_var("LABACLAW_WORKER_PLANE_MODE");
@@ -14898,6 +14926,7 @@ default_model = "legacy-model"
         std::env::remove_var("LABACLAW_RUSTFS_PREFIX");
         std::env::remove_var("LABACLAW_RUSTFS_FORCE_PATH_STYLE");
         std::env::remove_var("LABACLAW_WORKER_PLANE_NAMESPACE");
+        std::env::remove_var("LABACLAW_WORKER_PLANE_WORKER_IMAGE");
     }
 
     #[test]

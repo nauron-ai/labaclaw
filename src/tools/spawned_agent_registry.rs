@@ -63,6 +63,9 @@ pub struct SpawnedAgentSession {
     pub display_name: String,
     pub owner_agent_id: String,
     pub pack_id: String,
+    pub recycle_family_key: Option<String>,
+    pub compatibility_key: Option<String>,
+    pub runtime_image: Option<String>,
     pub task_profile: String,
     pub lifecycle_mode: String,
     pub primary_provider: String,
@@ -226,6 +229,9 @@ pub struct SpawnedAgentSummary {
     pub agent_id: String,
     pub display_name: String,
     pub pack_id: String,
+    pub recycle_family_key: Option<String>,
+    pub compatibility_key: Option<String>,
+    pub runtime_image: Option<String>,
     pub task_profile: String,
     pub lifecycle_mode: String,
     pub primary_provider: String,
@@ -243,6 +249,9 @@ impl SpawnedAgentSummary {
             agent_id: session.agent_id.clone(),
             display_name: session.display_name.clone(),
             pack_id: session.pack_id.clone(),
+            recycle_family_key: session.recycle_family_key.clone(),
+            compatibility_key: session.compatibility_key.clone(),
+            runtime_image: session.runtime_image.clone(),
             task_profile: session.task_profile.clone(),
             lifecycle_mode: session.lifecycle_mode.clone(),
             primary_provider: session.primary_provider.clone(),
@@ -262,6 +271,9 @@ pub struct SpawnedAgentStatusSnapshot {
     pub display_name: String,
     pub owner_agent_id: String,
     pub pack_id: String,
+    pub recycle_family_key: Option<String>,
+    pub compatibility_key: Option<String>,
+    pub runtime_image: Option<String>,
     pub task_profile: String,
     pub lifecycle_mode: String,
     pub primary_provider: String,
@@ -281,6 +293,7 @@ pub struct SpawnedAgentStatusSnapshot {
     pub result: Option<ToolResult>,
     pub last_error: Option<String>,
     pub progress: Vec<SpawnedAgentProgressEntry>,
+    pub latest_spec_path: Option<PathBuf>,
 }
 
 impl SpawnedAgentStatusSnapshot {
@@ -290,6 +303,9 @@ impl SpawnedAgentStatusSnapshot {
             display_name: session.display_name.clone(),
             owner_agent_id: session.owner_agent_id.clone(),
             pack_id: session.pack_id.clone(),
+            recycle_family_key: session.recycle_family_key.clone(),
+            compatibility_key: session.compatibility_key.clone(),
+            runtime_image: session.runtime_image.clone(),
             task_profile: session.task_profile.clone(),
             lifecycle_mode: session.lifecycle_mode.clone(),
             primary_provider: session.primary_provider.clone(),
@@ -309,6 +325,7 @@ impl SpawnedAgentStatusSnapshot {
             result: session.result.clone(),
             last_error: session.last_error.clone(),
             progress: session.progress.clone(),
+            latest_spec_path: None,
         }
     }
 }
@@ -447,6 +464,10 @@ fn load_snapshot_from_agent_home(agent_home: &Path) -> Result<SpawnedAgentStatus
         owner_agent_id: json_string(&spec, &["owner_agent_id"])
             .unwrap_or_else(|| "orchestrator".into()),
         pack_id: json_string(&spec, &["pack_id"]).unwrap_or_else(|| "general_specialist".into()),
+        recycle_family_key: json_string(&spec, &["recycle_policy", "family_key"]),
+        compatibility_key: json_string(&spec, &["recycle_policy", "compatibility_key"]),
+        runtime_image: json_string(&spec, &["recycle_policy", "runtime_image"])
+            .or_else(|| json_string(&spec, &["runtime", "image"])),
         task_profile: json_string(&spec, &["task_profile"])
             .unwrap_or_else(|| "fast_conversational".into()),
         lifecycle_mode,
@@ -473,6 +494,7 @@ fn load_snapshot_from_agent_home(agent_home: &Path) -> Result<SpawnedAgentStatus
         }),
         last_error,
         progress: Vec::new(),
+        latest_spec_path: Some(spec_path),
     })
 }
 

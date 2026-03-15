@@ -5,7 +5,8 @@
 //! child agent instance owned by the orchestrator.
 
 use super::spawned_agent_registry::{
-    SpawnedAgentProgressEntry, SpawnedAgentRegistry, SpawnedAgentServiceState, SpawnedAgentSession,
+    discover_all_status_snapshots, SpawnedAgentProgressEntry, SpawnedAgentRegistry,
+    SpawnedAgentServiceState, SpawnedAgentSession, SpawnedAgentStatusSnapshot,
     SpawnedAgentTaskState,
 };
 use super::traits::{Tool, ToolResult};
@@ -20,10 +21,12 @@ use crate::spawned_runtime::{
     write_task_request, SpawnedAgentRuntimeState, SpawnedAgentTaskRequest,
 };
 use crate::worker_plane::{
-    build_distributed_spawn_plan, build_local_artifact_refs, build_spawn_plan_from_refs,
-    local_file_ref, publish_json_message, spawn_request_payload, summarize_text_for_event,
-    upload_bytes_to_artifact_ref, worker_plane_enabled, write_distributed_spawn_plan,
-    COMMAND_TYPE_SPAWN_AGENT_REQUESTED,
+    build_artifact_refs, build_distributed_spawn_plan, build_local_artifact_refs,
+    build_spawn_plan_from_refs, local_file_ref, publish_json_message, spawn_request_payload,
+    summarize_text_for_event, upload_bytes_to_artifact_ref, worker_plane_enabled,
+    write_distributed_spawn_plan, COMMAND_TYPE_RESUME_AGENT_REQUESTED,
+    COMMAND_TYPE_SPAWN_AGENT_REQUESTED, COMMAND_TYPE_TASK_ASSIGNED,
+    COMMAND_TYPE_TERMINATE_AGENT_REQUESTED,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -31,6 +34,7 @@ use chrono::Utc;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -218,6 +222,14 @@ struct AgentRuntimeSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgentRecyclePolicySpec {
+    family_key: String,
+    compatibility_key: String,
+    strategy: String,
+    runtime_image: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgentWorkspaceMountSpec {
     host_path: String,
     container_path: String,
@@ -260,6 +272,7 @@ struct AgentSpec {
     memory_scope: AgentMemoryScopeSpec,
     artifact_policy: AgentArtifactPolicySpec,
     routing: AgentRoutingSpec,
+    recycle_policy: AgentRecyclePolicySpec,
     lifecycle_mode: String,
     task_profile: String,
     primary_llm: ModelBinding,
@@ -268,6 +281,16 @@ struct AgentSpec {
     model_selection_rationale: String,
     initial_mission: String,
     created_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct RecyclePlan {
+    family_key: String,
+    compatibility_key: String,
+    expected_worker_image: Option<String>,
+    reusable_agent: Option<SpawnedAgentStatusSnapshot>,
+    stale_agents: Vec<SpawnedAgentStatusSnapshot>,
+    busy_compatible_agents: Vec<SpawnedAgentStatusSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -480,6 +503,71 @@ impl Tool for SpawnAgentTool {
             read_only_rootfs: self.root_config.runtime.docker.read_only_rootfs,
         });
         let initial_mission = spec.initial_mission.clone();
+        let recycle_plan = build_recycle_plan(
+            &self.labaclaw_dir,
+            OWNER_AGENT_ID,
+            &request.agent_name,
+            &spec,
+        )?;
+
+        let terminated_stale_agent_ids = terminate_stale_agents(
+            self.root_config.as_ref(),
+            &self.spawner,
+            &recycle_plan.stale_agents,
+            distributed_backend,
+        )
+        .await?;
+
+        if let Some(existing_agent) = recycle_plan.reusable_agent.as_ref() {
+            let assigned_request_id = assign_task_to_existing_agent(
+                self.root_config.as_ref(),
+                existing_agent,
+                &request.task,
+                &request.context,
+                &initial_mission,
+                request.lifecycle_mode,
+                recycle_plan.expected_worker_image.as_deref(),
+                distributed_backend,
+            )
+            .await?;
+            let output = json!({
+                "agent_id": existing_agent.agent_id,
+                "status": "reused",
+                "message": "Compatible dedicated specialist was reused. Use spawned_agent_manage for live status.",
+                "delivery_backend": if distributed_backend {
+                    "redpanda_k8s"
+                } else {
+                    "local_docker"
+                },
+                "pack_id": spec.pack_id,
+                "task_profile": spec.task_profile,
+                "lifecycle_mode": spec.lifecycle_mode,
+                "selected_primary_model": {
+                    "provider": spec.primary_llm.provider,
+                    "model": spec.primary_llm.model,
+                },
+                "selected_routes": spec.local_model_routes,
+                "recycle": {
+                    "family_key": recycle_plan.family_key,
+                    "compatibility_key": recycle_plan.compatibility_key,
+                    "decision": "reuse_existing",
+                    "reused_agent_id": existing_agent.agent_id,
+                    "assigned_request_id": assigned_request_id,
+                    "terminated_stale_agent_ids": terminated_stale_agent_ids,
+                    "busy_compatible_agent_ids": recycle_plan
+                        .busy_compatible_agents
+                        .iter()
+                        .map(|snapshot| snapshot.agent_id.clone())
+                        .collect::<Vec<_>>(),
+                }
+            });
+
+            return Ok(ToolResult {
+                success: true,
+                output: serde_json::to_string_pretty(&output)?,
+                error: None,
+            });
+        }
 
         let agent_home = self.labaclaw_dir.join("spawned-agents").join(&agent_id);
         let runtime_state_path = runtime_state_path(&agent_home);
@@ -489,6 +577,9 @@ impl Tool for SpawnAgentTool {
             display_name: request.agent_name.clone(),
             owner_agent_id: OWNER_AGENT_ID.to_string(),
             pack_id: spec.pack_id.clone(),
+            recycle_family_key: Some(spec.recycle_policy.family_key.clone()),
+            compatibility_key: Some(spec.recycle_policy.compatibility_key.clone()),
+            runtime_image: Some(spec.recycle_policy.runtime_image.clone()),
             task_profile: spec.task_profile.clone(),
             lifecycle_mode: spec.lifecycle_mode.clone(),
             primary_provider: spec.primary_llm.provider.clone(),
@@ -583,6 +674,23 @@ impl Tool for SpawnAgentTool {
                 "model": spec.primary_llm.model,
             },
             "selected_routes": spec.local_model_routes,
+            "recycle": {
+                "family_key": recycle_plan.family_key,
+                "compatibility_key": recycle_plan.compatibility_key,
+                "decision": if recycle_plan.stale_agents.is_empty() {
+                    "spawn_fresh"
+                } else if terminated_stale_agent_ids.is_empty() {
+                    "spawn_fresh_with_retained_stale_agents"
+                } else {
+                    "respawn_after_stale_termination"
+                },
+                "terminated_stale_agent_ids": terminated_stale_agent_ids,
+                "busy_compatible_agent_ids": recycle_plan
+                    .busy_compatible_agents
+                    .iter()
+                    .map(|snapshot| snapshot.agent_id.clone())
+                    .collect::<Vec<_>>(),
+            }
         });
 
         Ok(ToolResult {
@@ -591,6 +699,304 @@ impl Tool for SpawnAgentTool {
             error: None,
         })
     }
+}
+
+fn build_recycle_plan(
+    labaclaw_dir: &Path,
+    owner_agent_id: &str,
+    display_name: &str,
+    spec: &AgentSpec,
+) -> Result<RecyclePlan> {
+    let family_key = spec.recycle_policy.family_key.clone();
+    let compatibility_key = spec.recycle_policy.compatibility_key.clone();
+    let expected_worker_image =
+        effective_expected_worker_image(&spec.runtime.image).map(ToOwned::to_owned);
+    let snapshots = discover_all_status_snapshots(labaclaw_dir)?;
+    let mut reusable_agent = None;
+    let mut stale_agents = Vec::new();
+    let mut busy_compatible_agents = Vec::new();
+
+    for snapshot in snapshots {
+        if snapshot.owner_agent_id != owner_agent_id
+            || snapshot.display_name != display_name
+            || snapshot.pack_id != spec.pack_id
+            || snapshot.lifecycle_mode != spec.lifecycle_mode
+        {
+            continue;
+        }
+        if matches!(
+            snapshot.service_state,
+            SpawnedAgentServiceState::Terminated | SpawnedAgentServiceState::Failed
+        ) {
+            continue;
+        }
+
+        let snapshot_family = snapshot.recycle_family_key.clone().unwrap_or_else(|| {
+            compute_recycle_family_key(
+                &snapshot.owner_agent_id,
+                &snapshot.pack_id,
+                &snapshot.display_name,
+            )
+        });
+        if snapshot_family != family_key {
+            continue;
+        }
+
+        let snapshot_compatibility = snapshot
+            .compatibility_key
+            .clone()
+            .unwrap_or_else(|| compatibility_fallback_for_snapshot(&snapshot));
+        if snapshot_compatibility == compatibility_key {
+            if snapshot.task_state == SpawnedAgentTaskState::Running
+                || snapshot.service_state == SpawnedAgentServiceState::Provisioning
+            {
+                busy_compatible_agents.push(snapshot);
+            } else if reusable_agent
+                .as_ref()
+                .map(|current: &SpawnedAgentStatusSnapshot| {
+                    current.updated_at < snapshot.updated_at
+                })
+                .unwrap_or(true)
+            {
+                reusable_agent = Some(snapshot);
+            }
+        } else {
+            stale_agents.push(snapshot);
+        }
+    }
+
+    stale_agents.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+    busy_compatible_agents.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+
+    Ok(RecyclePlan {
+        family_key,
+        compatibility_key,
+        expected_worker_image,
+        reusable_agent,
+        stale_agents,
+        busy_compatible_agents,
+    })
+}
+
+fn compatibility_fallback_for_snapshot(snapshot: &SpawnedAgentStatusSnapshot) -> String {
+    let payload = json!({
+        "pack_id": snapshot.pack_id,
+        "display_name": snapshot.display_name,
+        "task_profile": snapshot.task_profile,
+        "lifecycle_mode": snapshot.lifecycle_mode,
+        "primary_model": {
+            "provider": snapshot.primary_provider,
+            "model": snapshot.primary_model,
+        },
+        "local_route_hints": snapshot.local_route_hints,
+        "runtime_image": snapshot.runtime_image,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("serialize snapshot compatibility payload");
+    hex::encode(Sha256::digest(&bytes))
+}
+
+async fn terminate_stale_agents(
+    config: &Config,
+    spawner: &DockerAgentSpawner,
+    stale_agents: &[SpawnedAgentStatusSnapshot],
+    distributed_backend: bool,
+) -> Result<Vec<String>> {
+    let mut terminated_agent_ids = Vec::new();
+    for snapshot in stale_agents {
+        if snapshot.task_state == SpawnedAgentTaskState::Running {
+            continue;
+        }
+        if distributed_backend {
+            publish_json_message(
+                &config.worker_plane,
+                &config.worker_plane.redpanda.command_topic,
+                COMMAND_TYPE_TERMINATE_AGENT_REQUESTED,
+                &snapshot.agent_id,
+                &json!({
+                    "event_id": Uuid::new_v4().to_string(),
+                    "agent_id": snapshot.agent_id,
+                    "reason": format!(
+                        "recycled by orchestrator because compatibility key changed to {}",
+                        snapshot
+                            .compatibility_key
+                            .as_deref()
+                            .unwrap_or("new-revision")
+                    ),
+                    "requested_at": Utc::now().to_rfc3339(),
+                }),
+            )
+            .await?;
+        } else {
+            spawner.terminate_service(&snapshot.container_name).await?;
+        }
+        terminated_agent_ids.push(snapshot.agent_id.clone());
+    }
+    Ok(terminated_agent_ids)
+}
+
+async fn assign_task_to_existing_agent(
+    config: &Config,
+    snapshot: &SpawnedAgentStatusSnapshot,
+    task: &str,
+    context: &str,
+    boot_message: &str,
+    lifecycle_mode: LifecycleMode,
+    expected_worker_image: Option<&str>,
+    distributed_backend: bool,
+) -> Result<String> {
+    let request = SpawnedAgentTaskRequest {
+        request_id: Uuid::new_v4().to_string(),
+        message: boot_message.to_string(),
+        pack_id: Some(snapshot.pack_id.clone()),
+        task_profile: Some(snapshot.task_profile.clone()),
+        max_history_messages: Some(16),
+        max_tool_iterations: Some(config.agent.max_tool_iterations.min(12)),
+        compact_context: true,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    let request_path = write_task_request(&snapshot.config_dir, &request).await?;
+    update_external_runtime_state(
+        &snapshot.config_dir,
+        &snapshot.agent_id,
+        |state: &mut SpawnedAgentRuntimeState| {
+            state.lifecycle_status =
+                if snapshot.service_state == SpawnedAgentServiceState::Suspended {
+                    "suspended".into()
+                } else {
+                    "running".into()
+                };
+            state.task_status = "pending".into();
+            state.current_request_id = Some(request.request_id.clone());
+            state.last_request_id = Some(request.request_id.clone());
+            state.completed_at = None;
+            state.result_path = None;
+            state.result_metadata_path = None;
+            state.question_path = None;
+            state.error = None;
+        },
+    )
+    .await?;
+    write_event(
+        &snapshot.config_dir,
+        "AgentRecycleDecision",
+        json!({
+            "event_id": Uuid::new_v4().to_string(),
+            "agent_id": snapshot.agent_id,
+            "recycle_family": snapshot.recycle_family_key.clone(),
+            "compatibility_key": snapshot.compatibility_key.clone(),
+            "decision": "reuse_existing",
+            "task_summary": summarize_text_for_event(task),
+            "context_summary": summarize_text_for_event(context),
+            "request_id": request.request_id,
+            "recorded_at": Utc::now().to_rfc3339(),
+        }),
+    )
+    .await?;
+    if distributed_backend {
+        let spec_version = latest_spec_version_from_snapshot(snapshot)?;
+        let artifact_refs = build_artifact_refs(
+            &config.worker_plane,
+            &snapshot.agent_id,
+            &spec_version,
+            &request.request_id,
+        );
+        let request_bytes = fs::read(&request_path)
+            .await
+            .with_context(|| format!("Failed to read {}", request_path.display()))?;
+        upload_bytes_to_artifact_ref(
+            &config.worker_plane,
+            &artifact_refs.bootstrap_ref,
+            request_bytes,
+        )
+        .await?;
+        if snapshot.service_state == SpawnedAgentServiceState::Suspended {
+            publish_json_message(
+                &config.worker_plane,
+                &config.worker_plane.redpanda.command_topic,
+                COMMAND_TYPE_RESUME_AGENT_REQUESTED,
+                &snapshot.agent_id,
+                &json!({
+                    "event_id": Uuid::new_v4().to_string(),
+                    "agent_id": snapshot.agent_id,
+                    "requested_at": Utc::now().to_rfc3339(),
+                }),
+            )
+            .await?;
+        }
+        publish_json_message(
+            &config.worker_plane,
+            &config.worker_plane.redpanda.command_topic,
+            COMMAND_TYPE_TASK_ASSIGNED,
+            &snapshot.agent_id,
+            &json!({
+                "event_id": Uuid::new_v4().to_string(),
+                "agent_id": snapshot.agent_id,
+                "request_id": request.request_id,
+                "task_ref": artifact_refs.bootstrap_ref,
+                "assigned_at": Utc::now().to_rfc3339(),
+                "compatibility_key": snapshot
+                    .compatibility_key
+                    .clone()
+                    .unwrap_or_else(|| compatibility_fallback_for_snapshot(snapshot)),
+                "expected_worker_image": expected_worker_image,
+            }),
+        )
+        .await?;
+        write_event(
+            &snapshot.config_dir,
+            "AgentTaskAssigned",
+            json!({
+                "event_id": Uuid::new_v4().to_string(),
+                "agent_id": snapshot.agent_id,
+                "request_id": request.request_id,
+                "task_ref": artifact_refs.bootstrap_ref,
+                "assigned_at": Utc::now().to_rfc3339(),
+            }),
+        )
+        .await?;
+    } else if snapshot.service_state == SpawnedAgentServiceState::Suspended
+        && lifecycle_mode == LifecycleMode::Dedicated
+    {
+        DockerAgentSpawner::new(config.runtime.docker.clone())
+            .start_service(&snapshot.container_name)
+            .await?;
+    }
+
+    if !distributed_backend {
+        write_event(
+            &snapshot.config_dir,
+            "AgentTaskAssigned",
+            json!({
+                "event_id": Uuid::new_v4().to_string(),
+                "agent_id": snapshot.agent_id,
+                "request_id": request.request_id,
+                "task_ref": local_file_ref(&request_path),
+                "assigned_at": Utc::now().to_rfc3339(),
+            }),
+        )
+        .await?;
+    }
+
+    Ok(request.request_id)
+}
+
+fn latest_spec_version_from_snapshot(snapshot: &SpawnedAgentStatusSnapshot) -> Result<String> {
+    let spec_path = snapshot.latest_spec_path.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Spawned agent {} is missing latest spec path for recycle assignment",
+            snapshot.agent_id
+        )
+    })?;
+    let version = spec_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("Failed to derive spec version from {}", spec_path.display())
+        })?;
+    Ok(version.to_string())
 }
 
 async fn run_spawn_workflow(
@@ -627,6 +1033,8 @@ async fn run_spawn_workflow(
             "agent_id": spec.agent_id,
             "owner_agent_id": spec.owner_agent_id,
             "pack_id": spec.pack_id,
+            "recycle_family": spec.recycle_policy.family_key,
+            "compatibility_key": spec.recycle_policy.compatibility_key,
             "task_profile": spec.task_profile,
             "created_at": spec.created_at,
         }),
@@ -661,6 +1069,9 @@ async fn run_spawn_workflow(
                     &root_config.worker_plane,
                     &spec.agent_id,
                     &spec.owner_agent_id,
+                    &spec.recycle_policy.family_key,
+                    &spec.recycle_policy.compatibility_key,
+                    effective_expected_worker_image(&spec.recycle_policy.runtime_image),
                     &spec.lifecycle_mode,
                     &spec.task_profile,
                     &materialized.spec_version,
@@ -697,6 +1108,9 @@ async fn run_spawn_workflow(
             &root_config.worker_plane,
             &spec.agent_id,
             &spec.owner_agent_id,
+            &spec.recycle_policy.family_key,
+            &spec.recycle_policy.compatibility_key,
+            effective_expected_worker_image(&spec.recycle_policy.runtime_image),
             &spec.lifecycle_mode,
             &spec.task_profile,
             &materialized.spec_version,
@@ -716,6 +1130,9 @@ async fn run_spawn_workflow(
         &root_config.worker_plane,
         &spec.agent_id,
         &spec.owner_agent_id,
+        &spec.recycle_policy.family_key,
+        &spec.recycle_policy.compatibility_key,
+        effective_expected_worker_image(&spec.recycle_policy.runtime_image),
         &spec.lifecycle_mode,
         &spec.task_profile,
         distributed_artifact_refs.clone(),
@@ -724,6 +1141,9 @@ async fn run_spawn_workflow(
         &root_config.worker_plane,
         &spec.agent_id,
         &spec.owner_agent_id,
+        &spec.recycle_policy.family_key,
+        &spec.recycle_policy.compatibility_key,
+        effective_expected_worker_image(&spec.recycle_policy.runtime_image),
         &spec.lifecycle_mode,
         &spec.task_profile,
         &materialized.spec_version,
@@ -773,6 +1193,9 @@ async fn run_spawn_workflow(
             "requested_at": spawn_plan.spawn_command.requested_at.clone(),
             "delivery_backend": spawn_plan.delivery_backend.clone(),
             "worker_namespace": spawn_plan.worker_namespace.clone(),
+            "recycle_family": spawn_plan.spawn_command.recycle_family.clone(),
+            "compatibility_key": spawn_plan.spawn_command.compatibility_key.clone(),
+            "expected_worker_image": spawn_plan.spawn_command.expected_worker_image.clone(),
             "plan_path": spawn_plan_path.display().to_string(),
             "container_name": container_name,
             "image": image,
@@ -1102,10 +1525,17 @@ fn resolve_spawn_image(
     config: &Config,
     distributed_backend: bool,
 ) -> Result<String> {
+    let worker_plane_image = config.worker_plane.kubernetes.worker_image.trim();
     let image = image_override
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .filter(|value| !is_placeholder_spawn_image(value))
+        .or_else(|| {
+            distributed_backend
+                .then_some(worker_plane_image)
+                .filter(|value| !value.is_empty())
+                .filter(|value| !is_placeholder_spawn_image(value))
+        })
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| config.runtime.docker.image.trim().to_string());
 
@@ -2023,7 +2453,7 @@ fn build_agent_spec(request: AgentSpecBuildRequest<'_>) -> AgentSpec {
         })
         .collect::<Vec<_>>();
 
-    AgentSpec {
+    let mut spec = AgentSpec {
         schema_version: "agent_spec.v1".into(),
         agent_id: agent_id.to_string(),
         display_name: display_name.to_string(),
@@ -2071,6 +2501,12 @@ fn build_agent_spec(request: AgentSpecBuildRequest<'_>) -> AgentSpec {
             event_stream: "agent.event.v1".into(),
             heartbeat_stream: "agent.heartbeat.v1".into(),
         },
+        recycle_policy: AgentRecyclePolicySpec {
+            family_key: String::new(),
+            compatibility_key: String::new(),
+            strategy: "reuse_if_compatible_else_respawn".into(),
+            runtime_image: String::new(),
+        },
         lifecycle_mode: lifecycle_mode.as_str().into(),
         task_profile: task_profile.as_str().into(),
         primary_llm,
@@ -2079,7 +2515,9 @@ fn build_agent_spec(request: AgentSpecBuildRequest<'_>) -> AgentSpec {
         model_selection_rationale: selected_models.rationale.clone(),
         initial_mission,
         created_at: Utc::now().to_rfc3339(),
-    }
+    };
+    spec.recycle_policy = build_recycle_policy(&spec);
+    spec
 }
 
 fn build_initial_mission(
@@ -2134,6 +2572,75 @@ fn build_initial_mission(
         prompt.push_str("- Use only supplied market inputs and call out missing data instead of inventing it.\n");
     }
     prompt
+}
+
+fn build_recycle_policy(spec: &AgentSpec) -> AgentRecyclePolicySpec {
+    let family_key =
+        compute_recycle_family_key(&spec.owner_agent_id, &spec.pack_id, &spec.display_name);
+    let compatibility_key = compute_compatibility_key(spec);
+    AgentRecyclePolicySpec {
+        family_key,
+        compatibility_key,
+        strategy: "reuse_if_compatible_else_respawn".into(),
+        runtime_image: spec.runtime.image.clone(),
+    }
+}
+
+fn effective_expected_worker_image(image: &str) -> Option<&str> {
+    let trimmed = image.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("worker-plane-managed")
+        || is_placeholder_spawn_image(trimmed)
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn compute_recycle_family_key(owner_agent_id: &str, pack_id: &str, display_name: &str) -> String {
+    let normalized = format!(
+        "{}::{}::{}",
+        owner_agent_id.trim().to_ascii_lowercase(),
+        pack_id.trim().to_ascii_lowercase(),
+        slugify(display_name)
+    );
+    let digest = Sha256::digest(normalized.as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
+fn compute_compatibility_key(spec: &AgentSpec) -> String {
+    let payload = json!({
+        "schema_version": spec.schema_version,
+        "pack_id": spec.pack_id,
+        "tool_policy": {
+            "allowed_tools": spec.tool_policy.allowed_tools,
+            "denied_tools": spec.tool_policy.denied_tools,
+            "allowed_commands": spec.tool_policy.allowed_commands,
+        },
+        "runtime": {
+            "kind": spec.runtime.kind,
+            "image": spec.runtime.image,
+            "network": spec.runtime.network,
+            "read_only_rootfs": spec.runtime.read_only_rootfs,
+        },
+        "workspace_mounts": spec.workspace_mounts,
+        "artifact_policy": spec.artifact_policy,
+        "routing": spec.routing,
+        "lifecycle_mode": spec.lifecycle_mode,
+        "task_profile": spec.task_profile,
+        "primary_llm": {
+            "provider": spec.primary_llm.provider,
+            "model": spec.primary_llm.model,
+            "transport": spec.primary_llm.transport,
+            "max_tokens": spec.primary_llm.max_tokens,
+        },
+        "local_model_routes": spec.local_model_routes,
+        "reasoning_policy": spec.reasoning_policy,
+        "recycle_strategy": "reuse_if_compatible_else_respawn",
+    });
+    let bytes = serde_json::to_vec(&payload).expect("serialize compatibility payload");
+    hex::encode(Sha256::digest(&bytes))
 }
 
 async fn materialize_agent(
@@ -2544,6 +3051,73 @@ mod tests {
         Arc::new(policy)
     }
 
+    fn write_spawned_agent_fixture(
+        root: &Path,
+        agent_id: &str,
+        display_name: &str,
+        pack_id: &str,
+        family_key: &str,
+        compatibility_key: &str,
+        runtime_image: &str,
+        task_status: &str,
+        lifecycle_status: &str,
+        updated_at: &str,
+    ) {
+        let agent_home = root.join("spawned-agents").join(agent_id);
+        let spec_dir = agent_home.join("specs").join("v20260315");
+        std::fs::create_dir_all(&spec_dir).unwrap();
+        std::fs::create_dir_all(agent_home.join("workspace")).unwrap();
+        let spec = json!({
+            "agent_id": agent_id,
+            "display_name": display_name,
+            "owner_agent_id": OWNER_AGENT_ID,
+            "pack_id": pack_id,
+            "lifecycle_mode": "dedicated",
+            "task_profile": "deep_reasoning",
+            "primary_llm": {
+                "provider": "openrouter",
+                "model": "anthropic/claude-sonnet-4.6",
+            },
+            "local_model_routes": [],
+            "runtime": {
+                "image": runtime_image,
+            },
+            "recycle_policy": {
+                "family_key": family_key,
+                "compatibility_key": compatibility_key,
+                "strategy": "reuse_if_compatible_else_respawn",
+                "runtime_image": runtime_image,
+            },
+            "initial_mission": "Test mission",
+            "created_at": "2026-03-15T00:00:00Z"
+        });
+        std::fs::write(
+            spec_dir.join("agent-spec.json"),
+            serde_json::to_vec_pretty(&spec).unwrap(),
+        )
+        .unwrap();
+        let runtime_state = json!({
+            "agent_id": agent_id,
+            "lifecycle_status": lifecycle_status,
+            "task_status": task_status,
+            "current_request_id": serde_json::Value::Null,
+            "last_request_id": "req-prev",
+            "started_at": "2026-03-15T00:00:00Z",
+            "updated_at": updated_at,
+            "last_heartbeat_at": updated_at,
+            "completed_at": "2026-03-15T00:10:00Z",
+            "result_path": serde_json::Value::Null,
+            "result_metadata_path": serde_json::Value::Null,
+            "question_path": serde_json::Value::Null,
+            "error": serde_json::Value::Null
+        });
+        std::fs::write(
+            agent_home.join("runtime_state.json"),
+            serde_json::to_vec_pretty(&runtime_state).unwrap(),
+        )
+        .unwrap();
+    }
+
     async fn wait_for_terminal_task_state(
         manage_tool: &SpawnedAgentManageTool,
         agent_id: &str,
@@ -2637,6 +3211,148 @@ mod tests {
         let resolved = resolve_spawn_image(None, &config, true).unwrap();
 
         assert_eq!(resolved, "worker-plane-managed");
+    }
+
+    #[test]
+    fn resolve_spawn_image_prefers_explicit_worker_plane_image_when_configured() {
+        let mut config = Config::default();
+        config.worker_plane.kubernetes.worker_image =
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016".into();
+
+        let resolved = resolve_spawn_image(None, &config, true).unwrap();
+
+        assert_eq!(
+            resolved,
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016"
+        );
+    }
+
+    #[test]
+    fn build_recycle_plan_reuses_latest_compatible_agent_and_marks_stale_agents() {
+        let temp = TempDir::new().unwrap();
+        let family_key = compute_recycle_family_key(
+            OWNER_AGENT_ID,
+            "market_technical_analyst",
+            "market-technical-analyst",
+        );
+        write_spawned_agent_fixture(
+            temp.path(),
+            "market-technical-analyst-old",
+            "market-technical-analyst",
+            "market_technical_analyst",
+            &family_key,
+            "stale-compatibility",
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0014",
+            "completed",
+            "running",
+            "2026-03-15T00:05:00Z",
+        );
+        write_spawned_agent_fixture(
+            temp.path(),
+            "market-technical-analyst-new",
+            "market-technical-analyst",
+            "market_technical_analyst",
+            &family_key,
+            "current-compatibility",
+            "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016",
+            "completed",
+            "running",
+            "2026-03-15T00:15:00Z",
+        );
+
+        let spec = AgentSpec {
+            schema_version: "agent_spec.v1".into(),
+            agent_id: "candidate".into(),
+            display_name: "market-technical-analyst".into(),
+            owner_agent_id: OWNER_AGENT_ID.into(),
+            upstream_user_kind: "orchestrator".into(),
+            pack_id: "market_technical_analyst".into(),
+            persona: AgentPersonaSpec {
+                role: "Market technical analyst".into(),
+                mission: "Prepare trade setups".into(),
+                operating_style: Vec::new(),
+                responsibilities: Vec::new(),
+                prohibitions: Vec::new(),
+                direct_user: OWNER_AGENT_ID.into(),
+                indirect_user: "human_via_orchestrator".into(),
+            },
+            capabilities: Vec::new(),
+            tool_policy: AgentToolPolicySpec {
+                allowed_tools: Vec::new(),
+                denied_tools: Vec::new(),
+                allowed_commands: Vec::new(),
+            },
+            runtime: AgentRuntimeSpec {
+                kind: "docker".into(),
+                image: "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016".into(),
+                network: "none".into(),
+                memory_limit_mb: None,
+                cpu_limit: None,
+                read_only_rootfs: true,
+                daemon_host: "127.0.0.1".into(),
+                daemon_port: 0,
+            },
+            workspace_mounts: Vec::new(),
+            memory_scope: AgentMemoryScopeSpec {
+                strategy: "local_profile_workspace".into(),
+                retain_outputs: true,
+            },
+            artifact_policy: AgentArtifactPolicySpec {
+                spec_dir: "specs/current".into(),
+                events_dir: "events".into(),
+                workspace_dir: "workspace".into(),
+            },
+            routing: AgentRoutingSpec {
+                command_stream: "agent.command.v1".into(),
+                event_stream: "agent.event.v1".into(),
+                heartbeat_stream: "agent.heartbeat.v1".into(),
+            },
+            recycle_policy: AgentRecyclePolicySpec {
+                family_key: family_key.clone(),
+                compatibility_key: "current-compatibility".into(),
+                strategy: "reuse_if_compatible_else_respawn".into(),
+                runtime_image: "ghcr.io/nauron-ai/labaclaw-worker-plane:v0.1.9-0016".into(),
+            },
+            lifecycle_mode: "dedicated".into(),
+            task_profile: "deep_reasoning".into(),
+            primary_llm: ModelBinding {
+                hint: None,
+                provider: "openrouter".into(),
+                model: "anthropic/claude-sonnet-4.6".into(),
+                transport: None,
+                max_tokens: None,
+                selection_reason: "test".into(),
+            },
+            local_model_routes: Vec::new(),
+            reasoning_policy: "deep".into(),
+            model_selection_rationale: "test".into(),
+            initial_mission: "Prepare setup".into(),
+            created_at: "2026-03-15T00:20:00Z".into(),
+        };
+
+        let plan = build_recycle_plan(
+            temp.path(),
+            OWNER_AGENT_ID,
+            "market-technical-analyst",
+            &spec,
+        )
+        .unwrap();
+
+        assert_eq!(plan.family_key, family_key);
+        assert_eq!(plan.compatibility_key, "current-compatibility");
+        assert_eq!(
+            plan.reusable_agent
+                .as_ref()
+                .map(|snapshot| snapshot.agent_id.as_str()),
+            Some("market-technical-analyst-new")
+        );
+        assert_eq!(
+            plan.stale_agents
+                .iter()
+                .map(|snapshot| snapshot.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["market-technical-analyst-old"]
+        );
     }
 
     #[test]

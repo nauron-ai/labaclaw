@@ -70,6 +70,9 @@ impl Tool for SpawnedAgentListTool {
             merged
                 .entry(snapshot.agent_id.clone())
                 .and_modify(|existing| {
+                    existing.recycle_family_key = snapshot.recycle_family_key.clone();
+                    existing.compatibility_key = snapshot.compatibility_key.clone();
+                    existing.runtime_image = snapshot.runtime_image.clone();
                     existing.container_id = snapshot.container_id.clone();
                     existing.service_state = snapshot.service_state.as_str().to_string();
                     existing.task_state = snapshot.task_state.as_str().to_string();
@@ -79,6 +82,9 @@ impl Tool for SpawnedAgentListTool {
                     agent_id: snapshot.agent_id,
                     display_name: snapshot.display_name,
                     pack_id: snapshot.pack_id,
+                    recycle_family_key: snapshot.recycle_family_key,
+                    compatibility_key: snapshot.compatibility_key,
+                    runtime_image: snapshot.runtime_image,
                     task_profile: snapshot.task_profile,
                     lifecycle_mode: snapshot.lifecycle_mode,
                     primary_provider: snapshot.primary_provider,

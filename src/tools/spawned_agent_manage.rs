@@ -154,6 +154,9 @@ impl SpawnedAgentManageTool {
             "display_name": snapshot.display_name,
             "owner_agent_id": snapshot.owner_agent_id,
             "pack_id": snapshot.pack_id,
+            "recycle_family_key": snapshot.recycle_family_key,
+            "compatibility_key": snapshot.compatibility_key,
+            "runtime_image": snapshot.runtime_image,
             "task_profile": snapshot.task_profile,
             "lifecycle_mode": snapshot.lifecycle_mode,
             "primary_model": {
