@@ -629,21 +629,7 @@ fn extract_named_text(text: &str, label: &str) -> Option<String> {
         let marker = format!("{label}{separator}");
         if let Some(start) = lower.find(&marker) {
             let raw = &text[start + marker.len()..];
-            let value = raw
-                .split(['\n', ',', ';'])
-                .next()
-                .map(str::trim)
-                .filter(|candidate| !candidate.is_empty())?;
-            let normalized = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-                value.trim_matches('"').to_string()
-            } else {
-                value
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(value)
-                    .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '.'))
-                    .to_string()
-            };
+            let normalized = slice_named_value(raw)?;
             if !normalized.is_empty() {
                 return Some(normalized);
             }
@@ -665,27 +651,68 @@ fn extract_named_text(text: &str, label: &str) -> Option<String> {
             continue;
         }
         let raw = &text[idx + label.len() + relative_separator + 1..];
-        let value = raw
-            .split(['\n', ',', ';'])
-            .next()
-            .map(str::trim)
-            .filter(|candidate| !candidate.is_empty())?;
-        let normalized = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
-            value.trim_matches('"').to_string()
-        } else {
-            value
-                .split_whitespace()
-                .next()
-                .unwrap_or(value)
-                .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '.'))
-                .to_string()
-        };
+        let normalized = slice_named_value(raw)?;
         if !normalized.is_empty() {
             return Some(normalized);
         }
     }
 
     None
+}
+
+fn slice_named_value(raw: &str) -> Option<String> {
+    let mut end = raw.len();
+    for separator in ['\n', ',', ';'] {
+        if let Some(idx) = raw.find(separator) {
+            end = end.min(idx);
+        }
+    }
+    if let Some(idx) = raw.find(". ") {
+        end = end.min(idx);
+    }
+    if let Some(idx) = find_next_key_value_boundary(raw) {
+        end = end.min(idx);
+    }
+    let value = raw[..end]
+        .trim()
+        .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '.'))
+        .trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+        return Some(value.trim_matches('"').to_string());
+    }
+    Some(value.to_string())
+}
+
+fn find_next_key_value_boundary(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_whitespace() {
+            continue;
+        }
+        let mut idx = start;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || !is_assignment_key_char(bytes[idx]) {
+            continue;
+        }
+        let key_start = idx;
+        while idx < bytes.len() && is_assignment_key_char(bytes[idx]) {
+            idx += 1;
+        }
+        if idx == key_start || idx >= bytes.len() || bytes[idx] != b'=' {
+            continue;
+        }
+        return Some(start);
+    }
+    None
+}
+
+fn is_assignment_key_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
 
 fn extract_named_number(text: &str, label: &str) -> Option<f64> {
@@ -8632,6 +8659,20 @@ Let me check the result."#;
                 "source",
             ),
             Some("manual-chart".into())
+        );
+        assert_eq!(
+            extract_named_text(
+                "ticker=BTCUSDT timeframe=4h horizon=3d exchange=Binance source=manual-chart price=64000",
+                "horizon",
+            ),
+            Some("3d".into())
+        );
+        assert_eq!(
+            extract_named_text(
+                "ticker=BTCUSDT timeframe=4h horizon=3d exchange=Binance source=manual-chart price=64000",
+                "exchange",
+            ),
+            Some("Binance".into())
         );
     }
 }
