@@ -194,14 +194,15 @@ enum DelegatedAgentOutcome {
 
 fn maybe_prepare_responsibility_decision(message: &str) -> Option<ResponsibilityDecision> {
     let current_message = extract_current_user_message(message);
-    maybe_prepare_dev_calculator_decision(current_message)
-        .or_else(|| maybe_prepare_market_ta_decision(current_message))
+    let context_message = (current_message != message.trim()).then_some(message);
+    maybe_prepare_dev_calculator_decision(current_message, context_message)
+        .or_else(|| maybe_prepare_market_ta_decision(current_message, context_message))
         .or_else(|| {
             if current_message == message.trim() {
                 None
             } else {
-                maybe_prepare_dev_calculator_decision(message)
-                    .or_else(|| maybe_prepare_market_ta_decision(message))
+                maybe_prepare_dev_calculator_decision(message, None)
+                    .or_else(|| maybe_prepare_market_ta_decision(message, None))
             }
         })
 }
@@ -229,8 +230,13 @@ fn contains_any_token_case_insensitive(haystack: &str, needles: &[&str]) -> bool
         .any(|needle| tokens.iter().any(|token| token == needle))
 }
 
-fn maybe_prepare_dev_calculator_decision(message: &str) -> Option<ResponsibilityDecision> {
-    let lowered = message.to_ascii_lowercase();
+fn maybe_prepare_dev_calculator_decision(
+    message: &str,
+    context_message: Option<&str>,
+) -> Option<ResponsibilityDecision> {
+    let spec_message = context_message.unwrap_or(message);
+    let lowered = spec_message.to_ascii_lowercase();
+    let lowered_current = message.to_ascii_lowercase();
     let calculator_like =
         contains_any_case_insensitive(
             &lowered,
@@ -246,9 +252,9 @@ fn maybe_prepare_dev_calculator_decision(message: &str) -> Option<Responsibility
         return None;
     }
 
-    if is_large_or_heavy_scope(&lowered)
+    if is_large_or_heavy_scope(&lowered_current)
         && contains_any_case_insensitive(
-            &lowered,
+            &lowered_current,
             &[
                 "brief",
                 "prd",
@@ -355,14 +361,18 @@ fn maybe_prepare_dev_calculator_decision(message: &str) -> Option<Responsibility
         )));
     }
 
-    let brief = synthesize_calculator_brief(message);
+    let brief = synthesize_calculator_brief(spec_message);
     Some(ResponsibilityDecision::DelegateExecution(
-        build_software_builder_mission(message, &brief),
+        build_software_builder_mission(spec_message, &brief),
     ))
 }
 
-fn maybe_prepare_market_ta_decision(message: &str) -> Option<ResponsibilityDecision> {
-    let lowered = message.to_ascii_lowercase();
+fn maybe_prepare_market_ta_decision(
+    message: &str,
+    context_message: Option<&str>,
+) -> Option<ResponsibilityDecision> {
+    let spec_message = context_message.unwrap_or(message);
+    let lowered = spec_message.to_ascii_lowercase();
     let looks_like_market_ta = contains_any_case_insensitive(
         &lowered,
         &[
@@ -384,14 +394,14 @@ fn maybe_prepare_market_ta_decision(message: &str) -> Option<ResponsibilityDecis
         return None;
     }
 
-    let ticker = extract_first_named_text(message, &["ticker", "instrument", "symbol"]);
-    let timeframe = extract_first_named_text(message, &["timeframe", "tf"]);
-    let horizon = extract_first_named_text(message, &["horizon", "holding"]);
-    let exchange = extract_first_named_text(message, &["exchange", "market"]);
-    let source = extract_first_named_text(message, &["source", "data", "chart"]);
-    let price = extract_named_number(message, "price");
-    let support = extract_named_number(message, "support");
-    let resistance = extract_named_number(message, "resistance");
+    let ticker = extract_first_named_text(spec_message, &["ticker", "instrument", "symbol"]);
+    let timeframe = extract_first_named_text(spec_message, &["timeframe", "tf"]);
+    let horizon = extract_first_named_text(spec_message, &["horizon", "holding"]);
+    let exchange = extract_first_named_text(spec_message, &["exchange", "market"]);
+    let source = extract_first_named_text(spec_message, &["source", "data", "chart"]);
+    let price = extract_named_number(spec_message, "price");
+    let support = extract_named_number(spec_message, "support");
+    let resistance = extract_named_number(spec_message, "resistance");
 
     let mut missing = Vec::new();
     if ticker.is_none() {
@@ -426,9 +436,9 @@ fn maybe_prepare_market_ta_decision(message: &str) -> Option<ResponsibilityDecis
         )));
     }
 
-    let brief = synthesize_market_ta_brief(message);
+    let brief = synthesize_market_ta_brief(spec_message);
     Some(ResponsibilityDecision::DelegateExecution(
-        build_market_ta_mission(message, &brief),
+        build_market_ta_mission(spec_message, &brief),
     ))
 }
 
@@ -597,6 +607,42 @@ fn extract_named_text(text: &str, label: &str) -> Option<String> {
             }
         }
     }
+
+    for (idx, _) in lower.match_indices(&label) {
+        let after_label = &lower[idx + label.len()..];
+        let Some(relative_separator) = after_label.find(['=', ':']).filter(|offset| *offset <= 24)
+        else {
+            continue;
+        };
+        let descriptor = &after_label[..relative_separator];
+        if descriptor.is_empty()
+            || !descriptor.chars().all(|ch| {
+                ch.is_ascii_whitespace() || ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'
+            })
+        {
+            continue;
+        }
+        let raw = &text[idx + label.len() + relative_separator + 1..];
+        let value = raw
+            .split(['\n', ',', ';'])
+            .next()
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty())?;
+        let normalized = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+            value.trim_matches('"').to_string()
+        } else {
+            value
+                .split_whitespace()
+                .next()
+                .unwrap_or(value)
+                .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '.'))
+                .to_string()
+        };
+        if !normalized.is_empty() {
+            return Some(normalized);
+        }
+    }
+
     None
 }
 
@@ -8430,7 +8476,7 @@ Let me check the result."#;
     #[test]
     fn responsibility_decision_for_calculator_followup_uses_recent_context() {
         let decision = maybe_prepare_responsibility_decision(
-            "Recent conversation context:\nUser: stwórz kalkulator zmiennoprzecinkowy\nAssistant: doprecyzuj Rust, CLI, input, operatory, nawiasy, unary minus i delivery\n\nCurrent message:\nUżyj Rust. Ma to być CLI. Wejście: pojedyncze wyrażenie jako pierwszy argument. Operatory: + - * /. Wymagane nawiasy, unary minus i liczby f64. Delivery: artefakty workera i build logs.",
+            "Recent conversation context:\nUser: stwórz kalkulator zmiennoprzecinkowy\nAssistant: Zanim wybiorę wykonawcę, doprecyzuj proszę Rust, CLI, input, operatory, nawiasy, unary minus i delivery. Gdy to ustalimy, przygotuję brief i przekażę zadanie builderowi.\n\nCurrent message:\nUżyj Rust. Ma to być CLI. Wejście: pojedyncze wyrażenie jako pierwszy argument. Operatory: + - * /. Wymagane nawiasy, unary minus i liczby f64. Delivery: artefakty workera i build logs.",
         )
         .expect("calculator follow-up should reuse prior context");
 
@@ -8441,6 +8487,19 @@ Let me check the result."#;
             }
             other => panic!("expected DelegateExecution, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_named_text_accepts_extended_human_label_prefixes() {
+        let text = "Expression input format: single arithmetic expression as argv[1]. Delivery target: worker artifacts.";
+        assert_eq!(
+            extract_named_text(text, "expression").as_deref(),
+            Some("single")
+        );
+        assert_eq!(
+            extract_named_text(text, "delivery").as_deref(),
+            Some("worker")
+        );
     }
 
     #[test]
