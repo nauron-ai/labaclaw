@@ -394,14 +394,28 @@ fn maybe_prepare_market_ta_decision(
         return None;
     }
 
-    let ticker = extract_first_named_text(spec_message, &["ticker", "instrument", "symbol"]);
-    let timeframe = extract_first_named_text(spec_message, &["timeframe", "tf"]);
-    let horizon = extract_first_named_text(spec_message, &["horizon", "holding"]);
-    let exchange = extract_first_named_text(spec_message, &["exchange", "market"]);
-    let source = extract_first_named_text(spec_message, &["source", "data", "chart"]);
-    let price = extract_named_number(spec_message, "price");
-    let support = extract_named_number(spec_message, "support");
-    let resistance = extract_named_number(spec_message, "resistance");
+    let ticker = extract_first_named_text_prefer_current(
+        message,
+        context_message,
+        &["ticker", "instrument", "symbol"],
+    );
+    let timeframe =
+        extract_first_named_text_prefer_current(message, context_message, &["timeframe", "tf"]);
+    let horizon =
+        extract_first_named_text_prefer_current(message, context_message, &["horizon", "holding"]);
+    let exchange =
+        extract_first_named_text_prefer_current(message, context_message, &["exchange", "market"]);
+    let source = extract_first_named_text_prefer_current(
+        message,
+        context_message,
+        &["source", "data", "chart"],
+    );
+    let price = extract_named_number_prefer_current(message, context_message, "price");
+    let support = extract_named_number_prefer_current(message, context_message, "support");
+    let resistance = extract_named_number_prefer_current(message, context_message, "resistance");
+    let rsi = extract_named_number_prefer_current(message, context_message, "rsi");
+    let macd = extract_first_named_text_prefer_current(message, context_message, &["macd"]);
+    let trend = extract_first_named_text_prefer_current(message, context_message, &["trend"]);
 
     let mut missing = Vec::new();
     if ticker.is_none() {
@@ -436,9 +450,27 @@ fn maybe_prepare_market_ta_decision(
         )));
     }
 
-    let brief = synthesize_market_ta_brief(spec_message);
+    let brief = synthesize_market_ta_brief_from_fields(
+        ticker.as_deref().unwrap_or("unknown instrument"),
+        timeframe.as_deref().unwrap_or("unknown timeframe"),
+        horizon.as_deref().unwrap_or("unknown horizon"),
+    );
+    let delegated_task = format!(
+        "ticker={} timeframe={} horizon={} exchange={} source={} price={} support={} resistance={} rsi={} macd={} trend={}",
+        ticker.as_deref().unwrap_or("unknown"),
+        timeframe.as_deref().unwrap_or("unknown"),
+        horizon.as_deref().unwrap_or("unknown"),
+        exchange.as_deref().unwrap_or("unknown"),
+        source.as_deref().unwrap_or("unknown"),
+        price.unwrap_or_default(),
+        support.unwrap_or_default(),
+        resistance.unwrap_or_default(),
+        rsi.map(|value| value.to_string()).unwrap_or_else(|| "unknown".into()),
+        macd.as_deref().unwrap_or("unknown"),
+        trend.as_deref().unwrap_or("unknown"),
+    );
     Some(ResponsibilityDecision::DelegateExecution(
-        build_market_ta_mission(spec_message, &brief),
+        build_market_ta_mission(&delegated_task, &brief),
     ))
 }
 
@@ -491,13 +523,11 @@ fn synthesize_calculator_brief(message: &str) -> ResponsibilityBrief {
     }
 }
 
-fn synthesize_market_ta_brief(message: &str) -> ResponsibilityBrief {
-    let ticker = extract_first_named_text(message, &["ticker", "instrument", "symbol"])
-        .unwrap_or_else(|| "unknown instrument".into());
-    let timeframe = extract_first_named_text(message, &["timeframe", "tf"])
-        .unwrap_or_else(|| "unknown timeframe".into());
-    let horizon = extract_first_named_text(message, &["horizon", "holding"])
-        .unwrap_or_else(|| "unknown horizon".into());
+fn synthesize_market_ta_brief_from_fields(
+    ticker: &str,
+    timeframe: &str,
+    horizon: &str,
+) -> ResponsibilityBrief {
     ResponsibilityBrief {
         title: format!("Market technical analysis for {ticker}"),
         summary: format!(
@@ -580,6 +610,18 @@ fn extract_first_named_text(text: &str, labels: &[&str]) -> Option<String> {
         .find_map(|label| extract_named_text(text, label))
 }
 
+fn extract_first_named_text_prefer_current(
+    current_message: &str,
+    context_message: Option<&str>,
+    labels: &[&str],
+) -> Option<String> {
+    extract_first_named_text(current_message, labels).or_else(|| {
+        context_message
+            .and_then(|context| extract_first_named_text(context, labels))
+            .filter(|value| value != "...")
+    })
+}
+
 fn extract_named_text(text: &str, label: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let label = label.to_ascii_lowercase();
@@ -654,6 +696,15 @@ fn extract_named_number(text: &str, label: &str) -> Option<f64> {
         .unwrap_or(raw.as_str())
         .trim_end_matches(|ch: char| matches!(ch, ',' | ';' | ')'));
     numeric_prefix.parse::<f64>().ok()
+}
+
+fn extract_named_number_prefer_current(
+    current_message: &str,
+    context_message: Option<&str>,
+    label: &str,
+) -> Option<f64> {
+    extract_named_number(current_message, label)
+        .or_else(|| context_message.and_then(|context| extract_named_number(context, label)))
 }
 
 async fn maybe_handle_responsibility_decision(
@@ -8543,6 +8594,24 @@ Let me check the result."#;
             ResponsibilityDecision::DelegateExecution(mission) => {
                 assert_eq!(mission.pack_id, "market_technical_analyst");
                 assert!(mission.context.contains("trade setup"));
+            }
+            other => panic!("expected DelegateExecution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn responsibility_decision_for_market_ta_followup_prefers_current_values_over_prompt_example() {
+        let decision = maybe_prepare_responsibility_decision(
+            "Recent conversation context:\nUser: zrób analizę techniczną rynku\nAssistant: Żeby przygotować setup z analizy technicznej, podaj proszę ticker/instrument, timeframe, horizon, exchange lub market context, source chart/data, price snapshot, support level, resistance level. Najwygodniej w formacie `ticker=... timeframe=... horizon=... exchange=... source=... price=... support=... resistance=... rsi=... macd=... trend=...`.\n\nCurrent message:\nticker=BTCUSDT timeframe=4h horizon=3d exchange=Binance source=manual-chart price=64000 support=61800 resistance=66800 rsi=58 macd=bullish-cross trend=bullish. Chcę trade setup z biasem, entry, invalidation, TP i ryzykami.",
+        )
+        .expect("market ta follow-up should reuse current values");
+
+        match decision {
+            ResponsibilityDecision::DelegateExecution(mission) => {
+                assert_eq!(mission.pack_id, "market_technical_analyst");
+                assert!(mission.task.contains("ticker=BTCUSDT"));
+                assert!(mission.task.contains("price=64000"));
+                assert!(!mission.task.contains("ticker=..."));
             }
             other => panic!("expected DelegateExecution, got {other:?}"),
         }
